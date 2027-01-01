@@ -1,0 +1,4 @@
+pyTelegramBotAPI==4.24.0
+schedule==1.2.2
+yt-dlp==2025.1.15
+pytz==2024.2
