@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS users (
     quiz_score INTEGER DEFAULT 0,
     quiz_total INTEGER DEFAULT 0,
     quiz_mode TEXT DEFAULT NULL,
+    last_quiz_day INTEGER DEFAULT 0,
     created_at TEXT
 )
 """)
@@ -56,6 +57,13 @@ CREATE TABLE IF NOT EXISTS submissions (
 )
 """)
 conn.commit()
+
+# DB schema migration safety
+cur.execute("PRAGMA table_info(users)")
+existing_cols = {row[1] for row in cur.fetchall()}
+if "last_quiz_day" not in existing_cols:
+    cur.execute("ALTER TABLE users ADD COLUMN last_quiz_day INTEGER DEFAULT 0")
+    conn.commit()
 
 KANA_BASICS = [
     ("あ (a)", "အာ", "အခြေခံသရ - ပါးစပ်ကို ပုံမှန်ဖွင့်ပြီး အသံထွက်ပါ"),
@@ -104,20 +112,23 @@ def sync_playlist():
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(PLAYLIST_URL, download=False)
             entries = info.get("entries") or []
-            cur.execute("DELETE FROM playlist_videos")
+            rows = []
             idx = 1
             for e in entries:
                 vid = e.get("id")
                 title = e.get("title") or f"Lesson {idx}"
                 if vid:
                     url = f"https://www.youtube.com/watch?v={vid}"
-                    cur.execute(
-                        "INSERT INTO playlist_videos (idx, video_id, title, url) VALUES (?, ?, ?, ?)",
-                        (idx, vid, title, url)
-                    )
+                    rows.append((idx, vid, title, url))
                     idx += 1
-            conn.commit()
-            return idx - 1
+            if rows:
+                cur.execute("DELETE FROM playlist_videos")
+                cur.executemany(
+                    "INSERT INTO playlist_videos (idx, video_id, title, url) VALUES (?, ?, ?, ?)",
+                    rows
+                )
+                conn.commit()
+            return len(rows)
     except Exception as ex:
         print("Playlist sync error:", ex)
         return 0
@@ -160,21 +171,26 @@ def main_menu():
     return kb
 
 def send_daily_lesson(user_id, manual=False):
-    cur.execute("SELECT student_id, day_index, completed_playlist FROM users WHERE user_id = ?", (user_id,))
+    cur.execute("""
+        SELECT student_id, day_index, completed_playlist, last_quiz_day
+        FROM users WHERE user_id = ?
+    """, (user_id,))
     row = cur.fetchone()
     if not row:
         return
-    sid, day_idx, completed = row
+    sid, day_idx, completed, last_quiz_day = row
     total_videos = get_video_count()
     if total_videos == 0:
         sync_playlist()
         total_videos = get_video_count()
 
-    next_day = day_idx + 1
-
-    if next_day > 1 and (next_day - 1) % 7 == 0 and not manual:
+    if day_idx > 0 and day_idx % 6 == 0 and last_quiz_day != day_idx and not manual:
+        cur.execute("UPDATE users SET last_quiz_day = ? WHERE user_id = ?", (day_idx, user_id))
+        conn.commit()
         start_quiz(user_id, mode="weekly")
         return
+
+    next_day = day_idx + 1
 
     if total_videos > 0 and next_day > total_videos:
         cur.execute("UPDATE users SET completed_playlist = 1 WHERE user_id = ?", (user_id,))
@@ -188,7 +204,10 @@ def send_daily_lesson(user_id, manual=False):
     cur.execute("UPDATE users SET day_index = ?, pending_handwriting = 1 WHERE user_id = ?", (next_day, user_id))
     conn.commit()
 
-    video_line = f"🎬 <b>Video ({next_day}/{total_videos}):</b> <a href='{vid[2]}'>{vid[1]}</a>" if vid else "🎬 Playlist ကို sync လုပ်နေပါတယ်..."
+    if vid:
+        video_line = f"🎬 <b>Video ({next_day}/{total_videos}):</b> <a href='{vid[2]}'>{vid[1]}</a>"
+    else:
+        video_line = f"🎬 <b>Playlist:</b> <a href='{PLAYLIST_URL}'>YouTube Playlist ကို ဒီမှာကြည့်ပါ</a>"
 
     text = (
         f"✨ <b>စာလုပ်ချိန်ရောက်ပြီ! (Day {next_day})</b> ✨\n"
@@ -204,12 +223,12 @@ def send_daily_lesson(user_id, manual=False):
     bot.send_message(user_id, text, reply_markup=main_menu(), disable_web_page_preview=False)
 
 def start_quiz(user_id, mode="weekly"):
-    questions = MCQ_BANK if mode == "weekly" else MCQ_BANK * 2
+    limit = 6 if mode == "weekly" else len(MCQ_BANK)
     cur.execute("""
         UPDATE users
         SET quiz_mode = ?, quiz_index = 0, quiz_score = 0, quiz_total = ?
         WHERE user_id = ?
-    """, (mode, len(questions), user_id))
+    """, (mode, limit, user_id))
     conn.commit()
 
     header = "📚 <b>၇ ရက်ပြည့် (၆ ရက်စာ) စာမေးပွဲ Quiz</b>" if mode == "weekly" else "🏆 <b>Playlist ပြီးဆုံးခြင်း Final Task</b>"
@@ -234,7 +253,11 @@ def handle_mcq(call):
     correct = (choice == q["answer"])
 
     cur.execute("SELECT quiz_score, quiz_total, quiz_mode FROM users WHERE user_id = ?", (uid,))
-    score, total, mode = cur.fetchone()
+    row = cur.fetchone()
+    if not row:
+        bot.answer_callback_query(call.id, "Session expired. /start နှိပ်ပါ။")
+        return
+    score, total, mode = row
     if correct:
         score += 1
         feedback = "✅ <b>မှန်ပါတယ်!</b> အရမ်းတော်တယ် 👏"
@@ -248,13 +271,13 @@ def handle_mcq(call):
 
     bot.edit_message_text(f"{call.message.text}\n\n{feedback}", call.message.chat.id, call.message.message_id)
 
-    limit = 3 if mode == "weekly" else min(6, len(MCQ_BANK))
+    limit = total or (6 if mode == "weekly" else len(MCQ_BANK))
     if next_q < limit:
         send_mcq_question(uid, next_q)
     else:
         cur.execute("UPDATE users SET quiz_mode = NULL WHERE user_id = ?", (uid,))
         conn.commit()
-        label = "Weekly Quiz" if mode == "weekly" else "Final Task"
+        label = "၆ ရက်စာ Quiz" if mode == "weekly" else "Final Task"
         bot.send_message(
             uid,
             f"🎉 <b>{label} ပြီးပါပြီ!</b>\n"
@@ -262,6 +285,7 @@ def handle_mcq(call):
             f"ဆက်လက်ကြိုးစားပါနော် 💪",
             reply_markup=main_menu()
         )
+    bot.answer_callback_query(call.id)
 
 @bot.message_handler(commands=["start"])
 def cmd_start(message):
@@ -278,6 +302,13 @@ def cmd_start(message):
         f"• လက်ရေးပုံပို့ရင် Admin/သင့်ဆီ ပို့ပေးပြီး ID မှတ်တမ်းတင်မယ်",
         reply_markup=main_menu()
     )
+
+@bot.message_handler(commands=["sync"])
+def cmd_sync(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    count = sync_playlist()
+    bot.reply_to(message, f"Playlist synced: <b>{count}</b> videos.")
 
 @bot.message_handler(func=lambda m: m.text == "🌸 ယနေ့ သင်ခန်းစာ")
 def ui_lesson(message):
